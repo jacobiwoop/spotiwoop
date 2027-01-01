@@ -12,15 +12,16 @@ import java.util.concurrent.ConcurrentHashMap
 data class CachedTrackIds(
     val youtubeId: String? = null,
     val tubidyWatchId: String? = null,
+    val savedAt: Long = System.currentTimeMillis(),
 )
 
 /**
  * Cache persistant (JSON local) associant un spotifyTrackId à ses identifiants uniques
- * YouTube (videoId) et Tubidy (watchId).
- * Permet de sauter complètement l'étape de recherche lors des écoutes suivantes (~250ms).
+ * YouTube (videoId) et Tubidy (watchId), avec TTL de 7 jours pour éviter de figer un mauvais ID.
  */
 object TrackIdCache {
     private const val TAG = "TrackIdCache"
+    private const val TTL_MS = 7L * 24 * 3600 * 1000
     private val scope = CoroutineScope(Dispatchers.IO)
     private var cacheFile: File? = null
     private val memoryMap = ConcurrentHashMap<String, CachedTrackIds>()
@@ -36,7 +37,12 @@ object TrackIdCache {
 
     fun get(spotifyTrackId: String): CachedTrackIds? {
         if (spotifyTrackId.isBlank()) return null
-        return memoryMap[spotifyTrackId]
+        val entry = memoryMap[spotifyTrackId] ?: return null
+        if (System.currentTimeMillis() - entry.savedAt > TTL_MS) {
+            memoryMap.remove(spotifyTrackId)
+            return null
+        }
+        return entry
     }
 
     fun put(
@@ -50,9 +56,10 @@ object TrackIdCache {
         val updated = CachedTrackIds(
             youtubeId = youtubeId ?: existing?.youtubeId,
             tubidyWatchId = tubidyWatchId ?: existing?.tubidyWatchId,
+            savedAt = System.currentTimeMillis(),
         )
 
-        if (existing != updated) {
+        if (existing?.youtubeId != updated.youtubeId || existing?.tubidyWatchId != updated.tubidyWatchId) {
             memoryMap[spotifyTrackId] = updated
             save()
         }
@@ -66,15 +73,20 @@ object TrackIdCache {
             try {
                 val jsonStr = file.readText()
                 val root = JSONObject(jsonStr)
+                val now = System.currentTimeMillis()
                 val keys = root.keys()
                 while (keys.hasNext()) {
                     val key = keys.next()
                     val obj = root.optJSONObject(key)
                     if (obj != null) {
-                        memoryMap[key] = CachedTrackIds(
-                            youtubeId = obj.optString("yt").takeIf { it.isNotBlank() },
-                            tubidyWatchId = obj.optString("tubidy").takeIf { it.isNotBlank() },
-                        )
+                        val savedAt = obj.optLong("at", now)
+                        if (now - savedAt <= TTL_MS) {
+                            memoryMap[key] = CachedTrackIds(
+                                youtubeId = obj.optString("yt").takeIf { it.isNotBlank() },
+                                tubidyWatchId = obj.optString("tubidy").takeIf { it.isNotBlank() },
+                                savedAt = savedAt,
+                            )
+                        }
                     }
                 }
                 Log.d(TAG, "Chargé ${memoryMap.size} entrées d'IDs en cache")
@@ -93,6 +105,7 @@ object TrackIdCache {
                     val obj = JSONObject()
                     v.youtubeId?.let { obj.put("yt", it) }
                     v.tubidyWatchId?.let { obj.put("tubidy", it) }
+                    obj.put("at", v.savedAt)
                     root.put(k, obj)
                 }
                 file.writeText(root.toString())

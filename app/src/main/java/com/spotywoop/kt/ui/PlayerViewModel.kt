@@ -616,13 +616,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun cleanSongTitle(raw: String): String {
-        return raw.lowercase()
+        val stripped = raw
             .replace(Regex("""\([^)]*\)"""), "")
             .replace(Regex("""\[[^]]*\]"""), "")
-            .replace(Regex("""\b(feat\.?|ft\.?|official|video|audio|lyrics?|radio edit|remaster(ed)?)\b.*"""), "")
-            .replace(Regex("""[^a-z0-9\s]"""), " ")
-            .trim()
-            .replace(Regex("""\s+"""), " ")
+            .replace(Regex("""(?i)\b(feat\.?|ft\.?|official|video|audio|lyrics?|radio edit|remaster(ed)?)\b.*"""), "")
+        return com.spotywoop.kt.playback.SongMatch.normalize(stripped)
     }
 
     fun toggleLyrics() {

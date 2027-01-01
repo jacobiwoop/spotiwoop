@@ -40,22 +40,6 @@ object LyricsClient {
             }
             val started = System.currentTimeMillis()
 
-            // 0. API du site : une requête, réponse souvent déjà en cache. Si elle ne répond pas, on
-            // retombe sur LRCLIB en direct (jusqu'à 4 appels, longs quand LRCLIB rame).
-            val viaApi = runCatching {
-                kotlinx.coroutines.withTimeout(8_000) { SpotiwoopApi.lyrics(artist, title, album, durationSec) }
-            }
-            if (viaApi.isSuccess) {
-                val r = viaApi.getOrNull()
-                if (r != null) {
-                    cache[cacheKey] = r
-                    OfflineCache.write(diskKey, encode(r))
-                }
-                android.util.Log.i("Lyrics", "API '$artist - $title' (${durationSec}s) : ${r?.lines?.size ?: "aucune"} en ${System.currentTimeMillis() - started} ms")
-                return@withContext r
-            }
-            android.util.Log.w("Lyrics", "API indisponible (${viaApi.exceptionOrNull()?.message}), LRCLIB direct")
-
             // Nettoyage intelligent du titre
             // « Titre - Artiste » (Audiomack) comme « Artiste - Titre » (YouTube) : on écarte la partie
             // qui nomme un artiste, puis on garde la première restante (« - Radio Edit » tombe aussi).

@@ -7,9 +7,14 @@ object SongMatch {
     const val TOLERANCE_SEC = 5
 
     private val BRACKETS = Regex("""[\(\[《【「『（〔].*?[\)\]》】」』）〕]""")
+    private val HZ_REGEX = Regex("""\b\d{3,4}\s*hz\b""")
     private val ALTERED = listOf(
-        "432hz", "432 hz", "528hz", "528 hz", "slowed", "sped up", "speed up", "nightcore", "8d audio", "reverb",
-        "remix", "karaoke", "instrumental", "cover", "acoustic", "originally performed", "bootleg", "mashup",
+        "432hz", "432 hz", "528hz", "528 hz", "639hz", "639 hz", "slowed", "sped up", "speed up", "nightcore",
+        "8d audio", "8d", "reverb", "remix", "tiktok", "tik tok", "karaoke", "instrumental", "cover", "acoustic",
+        "originally performed", "bootleg", "mashup", "翻唱", "伴奏", "dj版", "live版", "纯音乐", "变速",
+    )
+    private val ARTIST_STOP_WORDS = setOf(
+        "the", "lil", "big", "dj", "mc", "mr", "ms", "dr", "los", "las", "les", "des", "and", "feat",
     )
 
     // Table de translittération phonétique pure (Romaji Hepburn) pour le japonais
@@ -61,14 +66,14 @@ object SongMatch {
         'タ' to "ta", 'チ' to "chi", 'ツ' to "tsu", 'テ' to "te", 'ト' to "to",
         'ナ' to "na", 'ニ' to "ni", 'ヌ' to "nu", 'ネ' to "ne", 'ノ' to "no",
         'ハ' to "ha", 'ヒ' to "hi", 'フ' to "fu", 'ヘ' to "he", 'ホ' to "ho",
-        'マ' to "ma", 'ミ' to "mi", 'む' to "mu", 'メ' to "me", 'モ' to "mo",
+        'マ' to "ma", 'ミ' to "mi", 'ム' to "mu", 'メ' to "me", 'モ' to "mo",
         'ヤ' to "ya", 'ユ' to "yu", 'ヨ' to "yo",
         'ラ' to "ra", 'リ' to "ri", 'ル' to "ru", 'レ' to "re", 'ロ' to "ro",
         'ワ' to "wa", 'ヰ' to "wi", 'ヱ' to "we", 'ヲ' to "o", 'ン' to "n",
         'ガ' to "ga", 'ギ' to "gi", 'グ' to "gu", 'ゲ' to "ge", 'ゴ' to "go",
         'ザ' to "za", 'ジ' to "ji", 'ズ' to "zu", 'ゼ' to "ze", 'ゾ' to "zo",
         'ダ' to "da", 'ヂ' to "ji", 'ヅ' to "zu", 'デ' to "de", 'ド' to "do",
-        'バ' to "ba", 'ビ' to "bi", 'ブ' to "bu", 'べ' to "be", 'ボ' to "bo",
+        'バ' to "ba", 'ビ' to "bi", 'ブ' to "bu", 'ベ' to "be", 'ボ' to "bo",
         'パ' to "pa", 'ピ' to "pi", 'プ' to "pu", 'ペ' to "pe", 'ポ' to "po",
         'ヴ' to "vu",
         'ァ' to "a", 'ィ' to "i", 'ゥ' to "u", 'ェ' to "e", 'ォ' to "o",
@@ -151,8 +156,15 @@ object SongMatch {
         }
     }
 
+    private fun hasKana(s: String): Boolean = s.any { ch ->
+        val c = ch.code
+        c in 0x3040..0x309F || c in 0x30A0..0x30FF
+    }
+
     fun transliterate(s: String): String {
         val pure = transliterateKanaPure(s)
+        // Si la chaîne est japonaise (présence de kana), éviter Any-Latin ICU qui convertit les kanji en pinyin mandarin.
+        if (hasKana(s)) return pure
         val translit = icuTransliterator ?: return pure
         val method = icuTransliterateMethod ?: return pure
         return try {
@@ -160,6 +172,14 @@ object SongMatch {
         } catch (_: Throwable) {
             pure
         }
+    }
+
+    fun isAlteredVersion(found: String, query: String): Boolean {
+        val lf = found.lowercase()
+        val lq = query.lowercase()
+        if (ALTERED.any { lf.contains(it) && !lq.contains(it) }) return true
+        if (HZ_REGEX.containsMatchIn(lf) && !HZ_REGEX.containsMatchIn(lq)) return true
+        return false
     }
 
     fun normalize(s: String): String =
@@ -199,17 +219,16 @@ object SongMatch {
             if (found.any { !query.contains(" $it ") }) return false
         }
 
-        val lowerTitle = foundTitle.lowercase()
-        val lowerQuery = listOfNotNull(artists, title).joinToString(" ").lowercase()
-        if (ALTERED.any { lowerTitle.contains(it) && !lowerQuery.contains(it) }) return false
+        val rawQuery = listOfNotNull(artists, title).joinToString(" ")
+        if (isAlteredVersion(foundTitle, rawQuery)) return false
 
-        // Correspondance de l'artiste : directe ou translittérée
-        val artistMatchesDirect = words(foundArtist).any { it.length >= 3 && query.contains(" $it ") }
+        // Correspondance de l'artiste : directe ou translittérée (sans stop-words génériques)
+        val artistMatchesDirect = words(foundArtist).any { it.length >= 3 && it !in ARTIST_STOP_WORDS && query.contains(" $it ") }
         if (artistMatchesDirect) return true
 
         val tFoundArtist = transliterate(foundArtist)
-        val tQuery = " " + normalize(transliterate(listOfNotNull(artists, title).joinToString(" "))) + " "
-        return words(tFoundArtist).any { it.length >= 3 && (tQuery.contains(" $it ") || tQuery.contains(it)) }
+        val tQuery = " " + normalize(transliterate(rawQuery)) + " "
+        return words(tFoundArtist).any { it.length >= 3 && it !in ARTIST_STOP_WORDS && (tQuery.contains(" $it ") || tQuery.contains(it)) }
     }
 
     /** Durée inconnue d'un côté ou de l'autre (0) : on ne peut pas écarter le titre. */

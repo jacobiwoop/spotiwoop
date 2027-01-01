@@ -18,12 +18,16 @@ android {
         applicationId = "com.spotywoop.kt"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.2.11"
+        versionCode = 24
+        versionName = "0.3.0"
 
         buildConfigField(
             "String", "ONLINE_RESOLVE_URL",
-            "\"${localProps.getProperty("onlineResolve.url", "https://online-resolve.vercel.app/api/resolve")}\"",
+            "\"${localProps.getProperty("onlineResolve.url", "https://spotiwoop.molo.dpdns.org/api/resolve")}\"",
+        )
+        buildConfigField(
+            "String", "SPOTIWOOP_BASE_URL",
+            "\"${localProps.getProperty("spotiwoop.baseUrl", "https://spotiwoop.molo.dpdns.org")}\"",
         )
         buildConfigField("String", "ONLINE_RESOLVE_API_KEY", "\"${localProps.getProperty("onlineResolve.apiKey", "")}\"")
     }

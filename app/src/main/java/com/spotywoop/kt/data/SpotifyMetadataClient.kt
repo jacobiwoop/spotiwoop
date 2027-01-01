@@ -53,9 +53,10 @@ class SpotifyMetadataClient(private val spotifyClient: SpotifyClient = SpotifyCl
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 
         fun base62ToGid(trackId: String): String {
+            val clean = trackId.removePrefix("sp:").trim()
             val alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
             var value = BigInteger.ZERO
-            for (c in trackId) {
+            for (c in clean) {
                 val idx = alphabet.indexOf(c)
                 require(idx >= 0) { "Caractère base62 invalide : $c" }
                 value = value.multiply(BigInteger.valueOf(62)).add(BigInteger.valueOf(idx.toLong()))

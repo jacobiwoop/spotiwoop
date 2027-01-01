@@ -566,12 +566,25 @@ fun NowPlayingScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
+                val shareCtx = androidx.compose.ui.platform.LocalContext.current
                 IconButton(
                     icon = Icons.Rounded.Share,
                     tint = Color.White.copy(alpha = 0.7f),
                     size = 36.dp,
                     iconSize = 20.dp,
-                    onClick = { /* Partager */ },
+                    onClick = {
+                        val spId = now.id.removePrefix("sp:")
+                        val link = if (now.id.startsWith("sp:") || (now.id.length == 22 && now.id.all { it.isLetterOrDigit() })) {
+                            "https://open.spotify.com/track/$spId"
+                        } else {
+                            "https://spotiwoop.molo.dpdns.org/search?q=${android.net.Uri.encode("${now.artist} ${now.title}")}"
+                        }
+                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(android.content.Intent.EXTRA_TEXT, "${now.title} — ${now.artist}\n$link")
+                        }
+                        shareCtx.startActivity(android.content.Intent.createChooser(intent, "Partager"))
+                    },
                 )
                 Spacer(Modifier.width(8.dp))
                 IconButton(

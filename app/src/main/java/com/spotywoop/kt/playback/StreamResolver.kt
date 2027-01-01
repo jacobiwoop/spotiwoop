@@ -40,8 +40,9 @@ class SpotifyPreviewSource(private val http: OkHttpClient) : StreamSource {
     override val name = "Aperçu Spotify"
 
     override fun resolve(spotifyTrackId: String): ResolvedStream {
+        val rawId = spotifyTrackId.removePrefix("sp:").trim()
         val request = Request.Builder()
-            .url("https://open.spotify.com/embed/track/$spotifyTrackId")
+            .url("https://open.spotify.com/embed/track/$rawId")
             .header("User-Agent", "Mozilla/5.0")
             .build()
         val html = http.newCall(request).execute().use { resp ->
@@ -117,7 +118,6 @@ object StreamResolver {
                 add(Lane("netease") { NetEaseSource.resolve(artist, title, durationMs) })
                 add(Lane("kuwo") { KuwoSource.resolve(artist, title, durationMs) })
                 add(Lane("qq") { QQSource.resolve(artist, title, durationMs) })
-                add(Lane("online-resolve", lastResort = true) { OnlineResolveSource.resolve(artist, title, durationMs, spotifyTrackId) })
                 add(Lane("waptrick", lastResort = true) { WaptrickSource.resolve(artist, title, durationMs) })
             }
             localYtDlSource?.let { yt ->

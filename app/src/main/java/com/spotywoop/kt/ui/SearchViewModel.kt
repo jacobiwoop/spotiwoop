@@ -108,6 +108,54 @@ class SearchViewModel(private val spotify: SpotifyClient = SpotifyClient()) : Vi
         }
     }
 
+    /** Résout un lien Spotify (open.spotify.com, spotify:, spotify.link, spoti.fi). */
+    fun resolveSpotifyLink(
+        rawUrl: String,
+        onAlbum: (String) -> Unit,
+        onPlaylist: (String) -> Unit,
+        onArtist: (String) -> Unit,
+        onTrack: (com.spotywoop.kt.data.TrackResult) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null, showSuggestions = false) }
+            try {
+                val link = spotify.resolveLink(rawUrl)
+                if (link == null) {
+                    _state.update { it.copy(loading = false) }
+                    onError("Lien Spotify non reconnu.")
+                    return@launch
+                }
+                when (link.kind) {
+                    "album" -> {
+                        _state.update { it.copy(loading = false) }
+                        onAlbum("sp:${link.id}")
+                    }
+                    "playlist" -> {
+                        _state.update { it.copy(loading = false) }
+                        onPlaylist("sp:${link.id}")
+                    }
+                    "artist" -> {
+                        _state.update { it.copy(loading = false) }
+                        onArtist("sp:${link.id}")
+                    }
+                    "track" -> {
+                        val tr = spotify.track(link.id)
+                        _state.update { it.copy(loading = false) }
+                        onTrack(tr)
+                    }
+                    else -> {
+                        _state.update { it.copy(loading = false) }
+                        onError("Type de lien non pris en charge.")
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false) }
+                onError(e.message ?: "Impossible d'ouvrir ce lien Spotify.")
+            }
+        }
+    }
+
     /** Charge une playlist Spotify par l'API du site puis rend ses titres pour la lecture. */
     fun playPlaylist(id: String, onTracks: (List<com.spotywoop.kt.data.TrackResult>) -> Unit, onError: () -> Unit) {
         viewModelScope.launch {

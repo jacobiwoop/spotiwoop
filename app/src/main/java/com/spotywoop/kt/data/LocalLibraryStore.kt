@@ -265,15 +265,49 @@ object LocalLibraryStore {
         }
     }
 
+    fun normalizeTrackId(id: String): String {
+        val t = id.trim()
+        return if (t.length == 22 && !t.contains(':') && t.all { it.isLetterOrDigit() }) "sp:$t" else t
+    }
+
+    /** Fusionne la bibliothèque reçue du cloud (déduplication par ID canonique). */
+    fun mergeFromCloud(liked: List<TrackResult>, playlists: List<UserPlaylist>, recent: List<TrackResult>) {
+        if (liked.isNotEmpty()) {
+            val existing = _likedTracks.value.associateBy { normalizeTrackId(it.id) }.toMutableMap()
+            for (t in liked) {
+                val id = normalizeTrackId(t.id)
+                if (id.isNotEmpty() && id !in existing) existing[id] = t.copy(id = id)
+            }
+            _likedTracks.value = existing.values.toList()
+        }
+        if (recent.isNotEmpty()) {
+            val existing = _recentlyPlayed.value.associateBy { normalizeTrackId(it.id) }.toMutableMap()
+            for (t in recent) {
+                val id = normalizeTrackId(t.id)
+                if (id.isNotEmpty() && id !in existing) existing[id] = t.copy(id = id)
+            }
+            _recentlyPlayed.value = existing.values.take(MAX_RECENT)
+        }
+        if (playlists.isNotEmpty()) {
+            val existing = _playlists.value.associateBy { it.id }.toMutableMap()
+            for (p in playlists) {
+                if (p.id.isNotBlank() && p.id !in existing) existing[p.id] = p
+            }
+            _playlists.value = existing.values.toList()
+        }
+        save()
+    }
+
     fun jsonToTrack(obj: JSONObject): TrackResult {
+        val rawId = obj.optString("id")
         return TrackResult(
-            id = obj.getString("id"),
-            name = obj.getString("name"),
-            artists = obj.optString("artists", ""),
+            id = normalizeTrackId(rawId),
+            name = obj.optString("name", obj.optString("title", "")),
+            artists = obj.optString("artists", obj.optString("artist", "")),
             album = obj.optString("album", ""),
-            durationMs = obj.optLong("durationMs", 0L),
-            cover = obj.optString("cover").takeIf { it.isNotBlank() },
-            isExplicit = obj.optBoolean("isExplicit", false),
+            durationMs = obj.optLong("durationMs", obj.optLong("duration", 0L) * 1000L),
+            cover = obj.optString("cover", obj.optString("image", "")).takeIf { it.isNotBlank() },
+            isExplicit = obj.optBoolean("isExplicit", obj.optBoolean("explicit", false)),
         )
     }
 }

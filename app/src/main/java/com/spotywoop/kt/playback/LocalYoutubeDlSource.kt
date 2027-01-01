@@ -130,10 +130,14 @@ class LocalYoutubeDlSource(private val context: Context) : StreamSource {
             // jouerait une autre chanson. Mieux vaut laisser l'autre source ou l'aperçu.
             throw IOException(e.message)
         } catch (e: Exception) {
-            Log.w(TAG, "Échec SpotDL Matcher: ${e.message}, essai ytsearch direct...")
+            Log.w(TAG, "Échec SpotDL Matcher: ${e.message}")
+            // Si on avait artiste + titre, éviter un ytsearch1 aveugle qui peut jouer une autre chanson.
+            if (!artists.isNullOrBlank() && !title.isNullOrBlank()) {
+                throw IOException("Correspondance YouTube non vérifiée : ${e.message}")
+            }
         }
 
-        // Étape 3 (Fallback) : Recherche classique YouTube
+        // Étape 3 (Fallback uniquement pour requêtes libres sans métadonnées)
         Log.d(TAG, "Recherche native YouTube pour: $query")
         val ytTarget = "ytsearch1:$query audio"
         return resolveTarget(ytTarget, isYouTube = true)

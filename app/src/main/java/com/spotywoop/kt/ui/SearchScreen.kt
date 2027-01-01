@@ -83,17 +83,26 @@ fun SearchScreen(
     val submit = {
         keyboard?.hide()
         focus.clearFocus()
-        vm.search()
+        val raw = state.query.trim()
+        if (com.spotywoop.kt.data.SpotifyClient.isSpotifyLink(raw)) {
+            vm.resolveSpotifyLink(
+                rawUrl = raw,
+                onAlbum = { ref -> onOpenAlbum(CollectionNav("album", ref, "Album Spotify", null, "")) },
+                onPlaylist = { ref -> onOpenAlbum(CollectionNav("playlist", ref, "Playlist Spotify", null, "")) },
+                onArtist = { ref -> onOpenArtist(ArtistNav(ref, "Artiste", null)) },
+                onTrack = { tr -> onPlayTrack(tr) },
+                onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+            )
+        } else {
+            vm.search()
+        }
     }
     // Un appui sur le champ de l'accueil ouvre la recherche, curseur dans le champ.
     LaunchedEffect(focusRequest) {
         if (focusRequest > 0) runCatching { focusRequester.requestFocus() }
     }
     val playPlaylist: (PlaylistResult) -> Unit = { pl ->
-        Toast.makeText(context, "Chargement de « ${pl.name} »…", Toast.LENGTH_SHORT).show()
-        vm.playPlaylist(pl.id, onTracks = { onPlayTracks(it, 0) }) {
-            Toast.makeText(context, "Impossible de charger ce contenu.", Toast.LENGTH_SHORT).show()
-        }
+        onOpenAlbum(CollectionNav("playlist", spRef(pl.id), pl.name, pl.cover, pl.owner.orEmpty()))
     }
 
     Column(
@@ -174,7 +183,7 @@ private fun LazyListScope.results(
     onOpenArtist: (ArtistNav) -> Unit,
     onPlayPlaylist: (PlaylistResult) -> Unit,
 ) {
-    val empty = results.tracks.isEmpty() && results.albums.isEmpty() && results.artists.isEmpty()
+    val empty = results.tracks.isEmpty() && results.albums.isEmpty() && results.artists.isEmpty() && results.playlists.isEmpty()
     if (empty) {
         item(key = "empty") { WebState(text = "Aucun résultat.") }
         return
@@ -240,7 +249,7 @@ private fun LazyListScope.results(
                 header("h-albums", "Albums")
                 albums("albums", results.albums.take(8))
             }
-            if (results.artists.size > 1) {
+            if (results.artists.isNotEmpty()) {
                 header("h-artists", "Artistes")
                 artists("artists", results.artists.take(8))
             }

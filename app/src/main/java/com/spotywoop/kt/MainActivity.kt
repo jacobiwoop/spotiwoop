@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
             com.spotywoop.kt.data.OfflineCache.saveMissing(DownloadManager.downloads.value.map { it.track })
         }
         com.spotywoop.kt.data.AppSettings.init(applicationContext)
+        com.spotywoop.kt.data.AccountManager.init(applicationContext)
         com.spotywoop.kt.data.AppUpdateManager.init(applicationContext)
         com.spotywoop.kt.data.AppUpdateManager.checkForUpdates(silent = true)
         setContent {
@@ -122,6 +123,19 @@ private fun App(
     var currentTab by rememberSaveable { mutableStateOf(MainTab.Home) }
     var showPlayer by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showJam by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(player) {
+        com.spotywoop.kt.data.JamManager.onRemoteSync = { track, isPlaying, posSec ->
+            if (track != null && player.state.value.current?.id != track.id) {
+                player.playTrackWithAutoRadio(track)
+            } else if (track != null) {
+                val currentlyPlaying = player.state.value.isPlaying
+                if (isPlaying != currentlyPlaying) player.togglePlay()
+                if (posSec > 0) player.seekTo((posSec * 1000).toLong())
+            }
+        }
+    }
     // Incrémenté quand on touche le champ de recherche de l'accueil : l'écran Recherche prend le focus.
     var searchFocusRequest by remember { mutableStateOf(0) }
 
@@ -418,7 +432,18 @@ private fun App(
             enter = slideInVertically { it },
             exit = slideOutVertically { it },
         ) {
-            SettingsScreen(onClose = { showSettings = false })
+            SettingsScreen(
+                onClose = { showSettings = false },
+                onOpenJam = { showSettings = false; showJam = true },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showJam,
+            enter = slideInVertically { it },
+            exit = slideOutVertically { it },
+        ) {
+            com.spotywoop.kt.ui.JamScreen(onClose = { showJam = false })
         }
 
         // Bulle de mise à jour : par-dessus tous les écrans, tant que la dernière version n'est pas installée
@@ -447,10 +472,11 @@ private fun App(
 
     // Gestion de la touche retour Android
     BackHandler(enabled = optionsTrack != null) { optionsTrack = null }
-    BackHandler(enabled = showSettings) { showSettings = false }
-    BackHandler(enabled = showPlayer && !showSettings) { showPlayer = false }
-    BackHandler(enabled = pages.isNotEmpty() && !showPlayer && !showSettings) { pages.removeAt(pages.lastIndex) }
-    BackHandler(enabled = currentTab != MainTab.Home && !showPlayer && !showSettings && pages.isEmpty()) {
+    BackHandler(enabled = showJam) { showJam = false }
+    BackHandler(enabled = showSettings && !showJam) { showSettings = false }
+    BackHandler(enabled = showPlayer && !showSettings && !showJam) { showPlayer = false }
+    BackHandler(enabled = pages.isNotEmpty() && !showPlayer && !showSettings && !showJam) { pages.removeAt(pages.lastIndex) }
+    BackHandler(enabled = currentTab != MainTab.Home && !showPlayer && !showSettings && !showJam && pages.isEmpty()) {
         currentTab = MainTab.Home
     }
 }

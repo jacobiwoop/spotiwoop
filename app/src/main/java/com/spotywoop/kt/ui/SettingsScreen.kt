@@ -45,6 +45,7 @@ import com.spotywoop.kt.data.TransliterationMode
 @Composable
 fun SettingsScreen(
     onClose: () -> Unit,
+    onOpenJam: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -76,6 +77,12 @@ fun SettingsScreen(
             )
         }
 
+        // --- SECTION JAM EN DIRECT (CODE À 6 CHIFFRES) ---
+        JamEntryCard(onOpenJam = onOpenJam)
+
+        // --- SECTION COMPTE & SYNCHRO CLOUD ---
+        AccountSettingsCard()
+
         // --- SECTION TRANSLITTÉRATION (JAPONAIS / ASIATIQUE) ---
         TransliterationSettingsCard()
 
@@ -105,10 +112,167 @@ fun SettingsScreen(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                "Version 1.0.0 (Native HQ)",
+                "Version ${BuildConfig.VERSION_NAME} (Native HQ)",
                 color = SpotyColors.TextMuted,
                 fontSize = 12.sp,
             )
+        }
+    }
+}
+
+@Composable
+private fun JamEntryCard(onOpenJam: () -> Unit) {
+    val jam by com.spotywoop.kt.data.JamManager.state.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SpotyColors.Surface, RoundedCornerShape(12.dp))
+            .clickable { onOpenJam() }
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                if (jam.code != null) "Jam en cours · ${jam.code}" else "Jam en direct",
+                color = if (jam.code != null) SpotyColors.SpotifyGreen else SpotyColors.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (jam.code != null) "${jam.members.size} participant(s) connecté(s)" else "Écoute synchronisée par code à 6 chiffres",
+                color = SpotyColors.TextSecondary,
+                fontSize = 12.sp,
+            )
+        }
+        Button(
+            onClick = onOpenJam,
+            colors = ButtonDefaults.buttonColors(containerColor = SpotyColors.SpotifyGreen, contentColor = Color.Black),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Text(if (jam.code != null) "Ouvrir" else "Lancer", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun AccountSettingsCard() {
+    val account by com.spotywoop.kt.data.AccountManager.state.collectAsStateWithLifecycle()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    var isRegister by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var username by remember { androidx.compose.runtime.mutableStateOf("") }
+    var displayName by remember { androidx.compose.runtime.mutableStateOf("") }
+    var password by remember { androidx.compose.runtime.mutableStateOf("") }
+    var errorMsg by remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SpotyColors.Surface, RoundedCornerShape(12.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Compte & Synchro cloud", color = SpotyColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        if (account.user != null) {
+            Text(
+                "Connecté en tant que ${account.user!!.displayName} (@${account.user!!.username})",
+                color = SpotyColors.SpotifyGreen,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            com.spotywoop.kt.data.AccountManager.syncPush()
+                                .onSuccess { android.widget.Toast.makeText(context, "Bibliothèque envoyée !", android.widget.Toast.LENGTH_SHORT).show() }
+                                .onFailure { android.widget.Toast.makeText(context, it.message ?: "Erreur", android.widget.Toast.LENGTH_SHORT).show() }
+                        }
+                    },
+                    enabled = !account.busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = SpotyColors.SpotifyGreen, contentColor = Color.Black),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Envoyer", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            com.spotywoop.kt.data.AccountManager.syncPull()
+                                .onSuccess { android.widget.Toast.makeText(context, "Bibliothèque synchronisée !", android.widget.Toast.LENGTH_SHORT).show() }
+                                .onFailure { android.widget.Toast.makeText(context, it.message ?: "Erreur", android.widget.Toast.LENGTH_SHORT).show() }
+                        }
+                    },
+                    enabled = !account.busy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Récupérer", color = SpotyColors.TextPrimary, fontSize = 12.sp)
+                }
+            }
+            TextButton(onClick = { com.spotywoop.kt.data.AccountManager.logout() }) {
+                Text("Se déconnecter", color = Color(0xFFFF6B6B), fontSize = 12.sp)
+            }
+        } else {
+            Text(
+                "Synchronise tes titres aimés et playlists entre ton téléphone et spotiwoop.molo.dpdns.org.",
+                color = SpotyColors.TextSecondary,
+                fontSize = 12.sp,
+            )
+            OutlinedTextField(
+                value = username,
+                onValueChange = { username = it },
+                label = { Text("Identifiant") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (isRegister) {
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = { Text("Nom affiché (optionnel)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Mot de passe") },
+                singleLine = true,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            errorMsg?.let { Text(it, color = Color(0xFFFF6B6B), fontSize = 12.sp) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = {
+                        errorMsg = null
+                        scope.launch {
+                            val res = if (isRegister) {
+                                com.spotywoop.kt.data.AccountManager.register(username, password, displayName)
+                            } else {
+                                com.spotywoop.kt.data.AccountManager.login(username, password)
+                            }
+                            res.onSuccess {
+                                password = ""
+                                com.spotywoop.kt.data.AccountManager.syncPull()
+                                android.widget.Toast.makeText(context, "Bienvenue ${it.displayName} !", android.widget.Toast.LENGTH_SHORT).show()
+                            }.onFailure {
+                                errorMsg = it.message ?: "Erreur de connexion"
+                            }
+                        }
+                    },
+                    enabled = !account.busy && username.isNotBlank() && password.length >= 6,
+                    colors = ButtonDefaults.buttonColors(containerColor = SpotyColors.SpotifyGreen, contentColor = Color.Black),
+                ) {
+                    Text(if (isRegister) "Créer" else "Connexion", fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = { isRegister = !isRegister; errorMsg = null }) {
+                    Text(if (isRegister) "J'ai déjà un compte" else "Créer un compte", color = SpotyColors.TextSecondary, fontSize = 12.sp)
+                }
+            }
         }
     }
 }

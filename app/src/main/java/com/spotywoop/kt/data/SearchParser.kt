@@ -43,8 +43,9 @@ object SearchParser {
         if (durationMs == 0.0) durationMs = track.obj("trackDuration").num("totalMilliseconds")
         val album = track.obj("albumOfTrack")
 
+        val rawId = idOf(track)
         TrackResult(
-            id = idOf(track),
+            id = if (rawId.isNotEmpty() && !rawId.contains(':')) "sp:$rawId" else rawId,
             name = name,
             artists = artistNames(track.obj("artists")),
             album = album.str("name"),
@@ -95,7 +96,9 @@ object SearchParser {
             id = idOf(playlist),
             name = name,
             cover = cover,
-            owner = playlist.obj("ownerV2").obj("data").str("name").ifEmpty { null },
+            owner = playlist.obj("ownerV2").obj("data").let { d ->
+                d.str("name").ifEmpty { d.obj("profile").str("name") }
+            }.ifEmpty { null },
         )
     }
 

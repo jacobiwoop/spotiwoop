@@ -21,7 +21,7 @@ object AudiomackSource {
     private const val USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
     private const val MAX_CANDIDATES = 3
 
-    data class Song(val id: Long, val title: String, val artist: String, val durationSec: Int)
+    data class Song(val id: Long, val title: String, val artist: String, val durationSec: Int, val urlSlug: String = "", val verified: Boolean = false)
 
     private val http = OkHttpClient.Builder().addInterceptor(com.spotywoop.kt.data.AppLog.Http)
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
@@ -32,12 +32,15 @@ object AudiomackSource {
             runCatching { streamUrl(id) }.getOrNull()?.let { return stream(it) }
         }
         val wanted = SongMatch.seconds(durationMs)
-        val query = listOfNotNull(artists, title).joinToString(" ").trim()
+        val query = SongMatch.searchTerm(artists, title)
         if (query.isEmpty()) return null
+        val rawQuery = listOfNotNull(artists, title).joinToString(" ")
         val body = get("/livesearch", mapOf("q" to query, "show" to "music", "sort" to "popular", "limit" to "10", "page" to "1"))
         val candidates = parseSearch(body)
+            .filter { !SongMatch.isAlteredVersion(it.urlSlug.replace('-', ' '), rawQuery) }
             .filter { SongMatch.sameRecording(it.title, it.artist, artists, title) }
             .filter { SongMatch.durationMatches(wanted, it.durationSec) }
+            .sortedByDescending { it.verified }
         for (song in candidates.take(MAX_CANDIDATES)) {
             // Refus du pays ou abonnement : on passe au suivant.
             val url = runCatching { streamUrl(song.id) }.getOrNull() ?: continue
@@ -58,10 +61,14 @@ object AudiomackSource {
         val items = JSONObject(body).optJSONArray("results") ?: return emptyList()
         return (0 until items.length()).map { items.getJSONObject(it) }
             .filter { it.optString("type") == "song" && !it.optBoolean("geo_restricted") && it.optString("premium_user_only") != "yes" }
-            .map { Song(it.optLong("id"), it.optString("title"), it.optString("artist"), it.optInt("duration")) }
+            .map {
+                val up = it.optJSONObject("uploader")
+                val ver = up?.optString("verified")?.lowercase() in setOf("yes", "true", "1") || up?.optBoolean("verified") == true
+                Song(it.optLong("id"), it.optString("title"), it.optString("artist"), it.optInt("duration"), it.optString("url_slug"), ver)
+            }
     }
 
-    private fun get(path: String, params: Map<String, String>): String {
+    internal fun get(path: String, params: Map<String, String> = emptyMap()): String {
         val endpoint = BASE + path
         val signed = params + mapOf(
             "oauth_consumer_key" to CONSUMER_KEY,
@@ -78,6 +85,53 @@ object AudiomackSource {
             if (!resp.isSuccessful) throw IOException("Audiomack : HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }
+    }
+
+    /** Titres ou albums en tendance (genre vide = tous). */
+    fun trending(genre: String, albums: Boolean, limit: Int = 12): org.json.JSONArray {
+        val g = genre.trim()
+        val path = if (g.isEmpty()) "/music/trending/page/1" else "/music/${percentEncode(g)}/trending/page/1"
+        val params = buildMap {
+            put("limit", limit.coerceIn(1, 50).toString())
+            if (albums) put("type", "album")
+        }
+        return extractList(get(path, params))
+    }
+
+    /** Dernières sorties (genre vide = tous). */
+    fun recent(genre: String, limit: Int = 12): org.json.JSONArray {
+        val g = genre.trim()
+        val path = if (g.isEmpty()) "/music/recent/page/1" else "/music/${percentEncode(g)}/recent/page/1"
+        return extractList(get(path, mapOf("limit" to limit.coerceIn(1, 50).toString())))
+    }
+
+    /** Classement hebdomadaire (songs, albums, playlists, artists) pour un pays et un genre. */
+    fun chart(kind: String, country: String, genre: String, limit: Int = 10): org.json.JSONArray {
+        val g = genre.trim()
+        val path = if (g.isEmpty()) "/chart/$kind/weekly/page/1" else "/chart/${percentEncode(g)}/$kind/weekly/page/1"
+        val params = buildMap {
+            put("limit", limit.coerceIn(1, 50).toString())
+            if (country.isNotBlank()) put("country", country.uppercase())
+        }
+        return extractList(get(path, params))
+    }
+
+    /** Album Audiomack et ses titres. */
+    fun album(artistSlug: String, albumSlug: String): JSONObject {
+        val body = get("/music/album/${percentEncode(artistSlug)}/${percentEncode(albumSlug)}")
+        return JSONObject(body).optJSONObject("results") ?: throw IOException("Album Audiomack introuvable")
+    }
+
+    /** Playlist Audiomack et ses titres. */
+    fun playlist(id: Long): JSONObject {
+        val body = get("/playlist/$id")
+        return JSONObject(body).optJSONObject("results") ?: throw IOException("Playlist Audiomack introuvable")
+    }
+
+    private fun extractList(body: String): org.json.JSONArray {
+        val trimmed = body.trim()
+        if (trimmed.startsWith("[")) return org.json.JSONArray(trimmed)
+        return JSONObject(trimmed).optJSONArray("results") ?: org.json.JSONArray()
     }
 
     internal fun signature(endpoint: String, params: Map<String, String>): String {

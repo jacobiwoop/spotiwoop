@@ -263,10 +263,22 @@ fun TrackOptionsSheet(
             }
 
             // Option 7 : Partager
+            val shareCtx = androidx.compose.ui.platform.LocalContext.current
             OptionRow(
                 icon = Icons.Outlined.Share,
                 title = "Partager",
                 onClick = {
+                    val spId = track.id.removePrefix("sp:")
+                    val link = if (track.id.startsWith("sp:") || (track.id.length == 22 && track.id.all { it.isLetterOrDigit() })) {
+                        "https://open.spotify.com/track/$spId"
+                    } else {
+                        "https://spotiwoop.molo.dpdns.org/search?q=${android.net.Uri.encode("${track.artists} ${track.name}")}"
+                    }
+                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_TEXT, "${track.name} — ${track.artists}\n$link")
+                    }
+                    shareCtx.startActivity(android.content.Intent.createChooser(intent, "Partager"))
                     onDismiss()
                 }
             )

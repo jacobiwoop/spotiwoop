@@ -1,17 +1,18 @@
 package com.spotywoop.kt.data
 
-import com.spotywoop.kt.BuildConfig
+import com.spotywoop.kt.playback.AudiomackSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.util.concurrent.TimeUnit
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
-/** Titre renvoyé par l'API du site (Audiomack ou Spotify), avec ses infos de classement. */
+/** Titre renvoyé par le catalogue (Audiomack ou Spotify), avec ses infos de classement. */
 data class ApiTrack(
     val track: TrackResult,
     val rank: Int = 0,
@@ -30,7 +31,7 @@ data class ApiCard(
     val plays: Long,
 )
 
-/** Fiche artiste du site : Spotify, artistes similaires d'Audiomack. */
+/** Fiche artiste : Spotify (statistiques, top titres, discographie, artistes similaires). */
 data class ArtistPage(
     val ref: String,
     val name: String,
@@ -49,7 +50,7 @@ data class ArtistPage(
 
 data class TopCity(val city: String, val country: String, val listeners: Long)
 
-/** Album ou playlist du site, avec ses informations de sortie. */
+/** Album ou playlist complet, avec ses informations de sortie. */
 data class CollectionPage(
     val kind: String,
     val ref: String,
@@ -75,37 +76,346 @@ data class DiscoverData(
 )
 
 /**
- * Client de l'API du site Spotiwoop (même projet Vercel que le résolveur) : page Découvrir
- * (Audiomack) et contenu des albums et playlists. Les titres Audiomack gardent leur identifiant
- * "am:<id>", que le résolveur lit directement.
+ * Catalogue 100 % autonome exécuté directement sur le téléphone (Audiomack + Spotify GraphQL),
+ * sans aucun appel à un serveur Vercel externe.
  */
 object SpotiwoopApi {
-    private val http = OkHttpClient.Builder().addInterceptor(com.spotywoop.kt.data.AppLog.Http)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val spotify = SpotifyClient()
+    private val isoDateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
 
-    private val base = BuildConfig.ONLINE_RESOLVE_URL.removeSuffix("/").removeSuffix("/resolve")
+    suspend fun discover(genre: String, country: String = "BJ"): DiscoverData = withContext(Dispatchers.IO) {
+        val cacheKey = "discover?genre=$genre&country=$country"
+        try {
+            val data = fetchDiscoverDirect(genre, country)
+            OfflineCache.write(cacheKey, encodeDiscover(data).toString())
+            data
+        } catch (e: IOException) {
+            OfflineCache.read(cacheKey)?.let { runCatching { decodeDiscover(JSONObject(it)) }.getOrNull() } ?: throw e
+        }
+    }
 
-    suspend fun discover(genre: String, country: String = "BJ"): DiscoverData {
-        val o = getOrCached("discover", "genre" to genre, "country" to country)
-        return DiscoverData(
-            trendingSongs = tracks(o.optJSONArray("trendingSongs")),
-            top = tracks(o.optJSONArray("top")),
-            trendingAlbums = cards(o.optJSONArray("trendingAlbums")),
-            recent = tracks(o.optJSONArray("recent")),
+    private suspend fun fetchDiscoverDirect(genre: String, country: String): DiscoverData = coroutineScope {
+        val songsJob = async(Dispatchers.IO) { runCatching { AudiomackSource.trending(genre, albums = false, limit = 12) } }
+        val albumsJob = async(Dispatchers.IO) { runCatching { AudiomackSource.trending(genre, albums = true, limit = 12) } }
+        val recentJob = async(Dispatchers.IO) { runCatching { AudiomackSource.recent(genre, limit = 12) } }
+        val topJob = async(Dispatchers.IO) { runCatching { AudiomackSource.chart("songs", country, genre, limit = 10) } }
+
+        val songs = songsJob.await().getOrNull()?.let(::parseAmTracks).orEmpty()
+        val albums = albumsJob.await().getOrNull()?.let { parseAmCards(it, "album") }.orEmpty()
+        val recent = recentJob.await().getOrNull()?.let(::parseAmTracks).orEmpty()
+        val top = topJob.await().getOrNull()?.let(::parseAmTracks).orEmpty()
+
+        if (songs.isNotEmpty() || albums.isNotEmpty() || recent.isNotEmpty() || top.isNotEmpty()) {
+            return@coroutineScope DiscoverData(
+                trendingSongs = songs,
+                top = top,
+                trendingAlbums = albums,
+                recent = recent,
+            )
+        }
+
+        // Repli direct sur Spotify si Audiomack ne répond pas
+        val spQuery = if (genre.isBlank()) "Top Hits" else genre
+        val spRes = spotify.search(spQuery, limit = 12, offset = 0)
+        if (spRes.tracks.isEmpty() && spRes.albums.isEmpty()) {
+            throw IOException("Catalogue indisponible")
+        }
+        DiscoverData(
+            trendingSongs = spRes.tracks.map { t ->
+                ApiTrack(track = t.copy(id = if (t.id.startsWith("sp:")) t.id else "sp:${t.id}"))
+            },
+            top = emptyList(),
+            trendingAlbums = spRes.albums.map { a ->
+                ApiCard(
+                    kind = "album",
+                    ref = "sp:${a.id}",
+                    title = a.name,
+                    subtitle = a.artists,
+                    image = a.cover,
+                    explicit = false,
+                    plays = 0L,
+                )
+            },
+            recent = emptyList(),
         )
     }
 
     /** Titres d'un album ou d'une playlist ; [ref] vaut "sp:<id>" ou "am:<…>". */
-    suspend fun collectionTracks(kind: String, ref: String): List<TrackResult> {
-        val route = if (kind == "album") "album" else "playlist"
-        return tracks(getOrCached(route, "ref" to ref).optJSONArray("tracks")).map { it.track }
-    }
+    suspend fun collectionTracks(kind: String, ref: String): List<TrackResult> =
+        collection(kind, ref).tracks
 
     /** Fiche artiste ; [ref] vaut "sp:<id>" ou "name:<nom>". */
-    suspend fun artist(ref: String): ArtistPage {
-        val o = getOrCached("artist", "ref" to ref)
+    suspend fun artist(ref: String): ArtistPage = withContext(Dispatchers.IO) {
+        val cacheKey = "artist?ref=$ref"
+        try {
+            val page = fetchArtistDirect(ref)
+            OfflineCache.write(cacheKey, encodeArtist(page).toString())
+            page
+        } catch (e: NotFound) {
+            throw e
+        } catch (e: IOException) {
+            OfflineCache.read(cacheKey)?.let { runCatching { decodeArtist(JSONObject(it)) }.getOrNull() } ?: throw e
+        }
+    }
+
+    private suspend fun fetchArtistDirect(ref: String): ArtistPage {
+        val id = when {
+            ref.startsWith("sp:") -> ref.removePrefix("sp:").trim()
+            ref.startsWith("name:") -> {
+                val name = ref.removePrefix("name:").trim()
+                if (name.isEmpty()) throw NotFound()
+                val want = com.spotywoop.kt.playback.SongMatch.normalize(name)
+                val res = spotify.search(name, limit = 8, offset = 0)
+                val exact = res.artists.firstOrNull { com.spotywoop.kt.playback.SongMatch.normalize(it.name) == want }
+                exact?.id ?: throw NotFound()
+            }
+            else -> throw NotFound()
+        }
+        if (id.isEmpty()) throw NotFound()
+        return spotify.artist(id)
+    }
+
+    /** Album ou playlist complet ; [ref] vaut "sp:<id>" ou "am:<…>". */
+    suspend fun collection(kind: String, ref: String): CollectionPage = withContext(Dispatchers.IO) {
+        val route = if (kind == "album") "album" else "playlist"
+        val cacheKey = "$route?ref=$ref"
+        try {
+            val page = fetchCollectionDirect(kind, ref)
+            OfflineCache.write(cacheKey, encodeCollection(page).toString())
+            page
+        } catch (e: NotFound) {
+            throw e
+        } catch (e: IOException) {
+            OfflineCache.read(cacheKey)?.let { runCatching { decodeCollection(kind, ref, JSONObject(it)) }.getOrNull() } ?: throw e
+        }
+    }
+
+    private suspend fun fetchCollectionDirect(kind: String, ref: String): CollectionPage {
+        return when {
+            ref.startsWith("sp:") -> {
+                val id = ref.removePrefix("sp:").trim()
+                if (id.isEmpty()) throw NotFound()
+                if (kind == "album") spotify.album(id) else spotify.playlist(id)
+            }
+            ref.startsWith("am:") -> {
+                val raw = ref.removePrefix("am:").trim()
+                if (kind == "album") {
+                    val slash = raw.indexOf('/')
+                    if (slash <= 0 || slash >= raw.lastIndex) throw NotFound()
+                    val artistSlug = raw.substring(0, slash)
+                    val albumSlug = raw.substring(slash + 1)
+                    parseAmAlbum(ref, AudiomackSource.album(artistSlug, albumSlug))
+                } else {
+                    val id = raw.toLongOrNull() ?: throw NotFound()
+                    parseAmPlaylist(ref, AudiomackSource.playlist(id))
+                }
+            }
+            else -> throw NotFound()
+        }
+    }
+
+    /** Référence d'un album connu seulement par son nom (menu ⋮ d'un titre) : premier album du même artiste. */
+    suspend fun findAlbumRef(album: String, artist: String): String? = withContext(Dispatchers.IO) {
+        val q = "$album $artist".trim()
+        if (q.isEmpty()) return@withContext null
+        val albums = runCatching { spotify.search(q, limit = 10, offset = 0).albums }.getOrDefault(emptyList())
+        val main = artist.substringBefore(",").trim()
+        val match = albums.firstOrNull { it.name.equals(album, true) && it.artists.contains(main, true) }
+            ?: albums.firstOrNull { it.name.equals(album, true) }
+            ?: albums.firstOrNull { it.artists.contains(main, true) }
+        match?.id?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
+    }
+
+    /** Radio Spotify d'un artiste (bouton « Radio de l'artiste »). */
+    suspend fun artistRadio(name: String): List<TrackResult> = withContext(Dispatchers.IO) {
+        if (name.isBlank()) return@withContext emptyList()
+        spotify.artistRadio(name)
+    }
+
+    /** Suggestions locales sans serveur externe (YouTube et radio Spotify sont déjà appelés en amont). */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun radio(seedId: String, artists: String, title: String, durationMs: Long): List<TrackResult> =
+        emptyList()
+
+    /** Plus d'appel serveur pour les paroles : LyricsClient interroge directement LRCLIB / KPoe / SpicyLyrics. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun lyrics(artist: String, title: String, album: String?, durationSec: Long): LyricsResult? =
+        null
+
+    private class NotFound : IOException("introuvable")
+
+    // ---------- Parsing Audiomack direct ----------
+
+    private fun amImage(u: String?, width: Int): String? {
+        if (u.isNullOrBlank()) return null
+        if (!u.contains("i.audiomack.com") || u.contains("?")) return u
+        return "$u?width=$width"
+    }
+
+    private fun flexString(o: JSONObject, key: String): String {
+        val v = o.opt(key) ?: return ""
+        return when (v) {
+            is JSONObject -> v.optString("name", "")
+            is Boolean -> ""
+            JSONObject.NULL -> ""
+            else -> v.toString().let { if (it == "null" || it == "false" || it == "true") "" else it }
+        }
+    }
+
+    private fun flexLong(o: JSONObject, key: String): Long {
+        val v = o.opt(key) ?: return 0L
+        return when (v) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull() ?: v.toDoubleOrNull()?.toLong() ?: 0L
+            else -> 0L
+        }
+    }
+
+    private fun parseAmTrack(it: JSONObject): ApiTrack? {
+        val id = flexLong(it, "id").takeIf { it > 0 } ?: flexLong(it, "song_id")
+        val title = flexString(it, "title")
+        if (id <= 0 || title.isBlank()) return null
+        var artist = flexString(it, "artist")
+        val feat = flexString(it, "featuring")
+        if (feat.isNotBlank() && !artist.contains(feat, ignoreCase = true)) {
+            artist = if (artist.isBlank()) feat else "$artist feat. $feat"
+        }
+        val rankData = it.optJSONObject("rank_data")
+        val stats = it.optJSONObject("stats")
+        return ApiTrack(
+            track = TrackResult(
+                id = "am:$id",
+                name = title,
+                artists = artist,
+                album = flexString(it, "album"),
+                durationMs = flexLong(it, "duration") * 1000L,
+                cover = amImage(flexString(it, "image"), 300),
+                isExplicit = flexString(it, "explicit") == "yes",
+            ),
+            rank = rankData?.optInt("rank", 0) ?: 0,
+            change = rankData?.optString("dailyChange", "") ?: "",
+            plays = stats?.let { s -> flexLong(s, "plays-raw") } ?: 0L,
+        )
+    }
+
+    private fun parseAmTracks(arr: JSONArray): List<ApiTrack> =
+        (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseAmTrack) }
+
+    private fun parseAmCards(arr: JSONArray, kind: String): List<ApiCard> =
+        (0 until arr.length()).mapNotNull { i ->
+            val it = arr.optJSONObject(i) ?: return@mapNotNull null
+            val uploader = it.optJSONObject("uploader")
+            val ref = when (kind) {
+                "album" -> {
+                    val uSlug = uploader?.optString("url_slug", "").orEmpty()
+                    val slug = flexString(it, "url_slug")
+                    if (uSlug.isNotBlank() && slug.isNotBlank()) "am:$uSlug/$slug" else ""
+                }
+                "playlist" -> flexLong(it, "id").takeIf { id -> id > 0 }?.let { id -> "am:$id" }.orEmpty()
+                else -> ""
+            }
+            val title = flexString(it, "title")
+            if (ref.isBlank() || title.isBlank()) return@mapNotNull null
+            val sub = flexString(it, "artist").ifBlank { uploader?.optString("name", "").orEmpty() }.ifBlank { null }
+            val stats = it.optJSONObject("stats")
+            ApiCard(
+                kind = kind,
+                ref = ref,
+                title = title,
+                subtitle = sub,
+                image = amImage(flexString(it, "image"), 400),
+                explicit = flexString(it, "explicit") == "yes",
+                plays = stats?.let { s -> flexLong(s, "plays-raw") } ?: 0L,
+            )
+        }
+
+    private fun parseAmAlbum(ref: String, a: JSONObject): CollectionPage {
+        val cover = amImage(flexString(a, "image"), 640)
+        val artist = flexString(a, "artist")
+        val released = flexLong(a, "released")
+        val date = if (released > 0) isoDateFormatter.format(Instant.ofEpochSecond(released)) else null
+        val rawTracks = a.optJSONArray("tracks") ?: JSONArray()
+        val trackList = parseAmTracks(rawTracks).map {
+            if (it.track.cover.isNullOrBlank()) it.track.copy(cover = cover) else it.track
+        }
+        return CollectionPage(
+            kind = "album",
+            ref = ref,
+            title = flexString(a, "title"),
+            subtitle = artist.ifBlank { null },
+            subtitleRef = artist.takeIf { it.isNotBlank() }?.let { "name:$it" },
+            image = cover,
+            description = flexString(a, "description").ifBlank { null },
+            date = date,
+            label = null,
+            copyright = null,
+            plays = a.optJSONObject("stats")?.let { flexLong(it, "plays-raw") } ?: 0L,
+            followers = 0L,
+            totalTracks = trackList.size,
+            tracks = trackList,
+        )
+    }
+
+    private fun parseAmPlaylist(ref: String, p: JSONObject): CollectionPage {
+        val rawTracks = p.optJSONArray("tracks") ?: JSONArray()
+        val trackList = parseAmTracks(rawTracks).map { it.track }
+        return CollectionPage(
+            kind = "playlist",
+            ref = ref,
+            title = flexString(p, "title"),
+            subtitle = flexString(p, "artist").ifBlank { null },
+            subtitleRef = null,
+            image = amImage(flexString(p, "image"), 640),
+            description = flexString(p, "description").ifBlank { null },
+            date = null,
+            label = null,
+            copyright = null,
+            plays = p.optJSONObject("stats")?.let { flexLong(it, "plays-raw") } ?: 0L,
+            followers = 0L,
+            totalTracks = trackList.size,
+            tracks = trackList,
+        )
+    }
+
+    // ---------- Sérialisation OfflineCache ----------
+
+    private fun encodeDiscover(d: DiscoverData): JSONObject = JSONObject().apply {
+        put("trendingSongs", encodeTracks(d.trendingSongs))
+        put("top", encodeTracks(d.top))
+        put("trendingAlbums", encodeCards(d.trendingAlbums))
+        put("recent", encodeTracks(d.recent))
+    }
+
+    private fun decodeDiscover(o: JSONObject): DiscoverData = DiscoverData(
+        trendingSongs = decodeTracks(o.optJSONArray("trendingSongs")),
+        top = decodeTracks(o.optJSONArray("top")),
+        trendingAlbums = decodeCards(o.optJSONArray("trendingAlbums")),
+        recent = decodeTracks(o.optJSONArray("recent")),
+    )
+
+    private fun encodeArtist(p: ArtistPage): JSONObject = JSONObject().apply {
+        put("ref", p.ref)
+        put("name", p.name)
+        put("image", p.image.orEmpty())
+        put("banner", p.banner.orEmpty())
+        put("followers", p.followers)
+        put("monthlyListeners", p.monthlyListeners)
+        put("bio", p.bio.orEmpty())
+        put("topCities", JSONArray().apply {
+            p.topCities.forEach { c ->
+                put(JSONObject().put("city", c.city).put("country", c.country).put("listeners", c.listeners))
+            }
+        })
+        put("topTracks", encodeTracks(p.topTracks.map { ApiTrack(it) }))
+        put("albums", encodeCards(p.albums))
+        put("singles", encodeCards(p.singles))
+        put("related", encodeCards(p.related))
+        put("links", JSONArray().apply {
+            p.links.forEach { (n, u) -> put(JSONObject().put("name", n).put("url", u)) }
+        })
+    }
+
+    private fun decodeArtist(o: JSONObject): ArtistPage {
         val cities = o.optJSONArray("topCities")
         val links = o.optJSONArray("links")
         return ArtistPage(
@@ -119,114 +429,67 @@ object SpotiwoopApi {
             topCities = (0 until (cities?.length() ?: 0)).map { i ->
                 cities!!.getJSONObject(i).let { TopCity(it.optString("city"), it.optString("country"), it.optLong("listeners")) }
             },
-            topTracks = tracks(o.optJSONArray("topTracks")).map { it.track },
-            albums = cards(o.optJSONArray("albums")),
-            singles = cards(o.optJSONArray("singles")),
-            related = cards(o.optJSONArray("related")),
-            links = (0 until (links?.length() ?: 0)).map { i -> links!!.getJSONObject(i).let { it.optString("name") to it.optString("url") } },
+            topTracks = decodeTracks(o.optJSONArray("topTracks")).map { it.track },
+            albums = decodeCards(o.optJSONArray("albums")),
+            singles = decodeCards(o.optJSONArray("singles")),
+            related = decodeCards(o.optJSONArray("related")),
+            links = (0 until (links?.length() ?: 0)).map { i ->
+                links!!.getJSONObject(i).let { it.optString("name") to it.optString("url") }
+            },
         )
     }
 
-    /** Album ou playlist complet ; [ref] vaut "sp:<id>" ou "am:<…>". */
-    suspend fun collection(kind: String, ref: String): CollectionPage {
-        val o = getOrCached(if (kind == "album") "album" else "playlist", "ref" to ref)
-        return CollectionPage(
-            kind = kind,
-            ref = o.optString("ref").ifBlank { ref },
-            title = o.optString("title"),
-            subtitle = o.optString("subtitle").ifBlank { null },
-            subtitleRef = o.optString("subtitleRef").ifBlank { null },
-            image = o.optString("image").ifBlank { null },
-            description = o.optString("description").ifBlank { null },
-            date = o.optString("date").ifBlank { null },
-            label = o.optString("label").ifBlank { null },
-            copyright = o.optString("copyright").ifBlank { null },
-            plays = o.optLong("plays"),
-            followers = o.optLong("followers"),
-            totalTracks = o.optInt("totalTracks"),
-            tracks = tracks(o.optJSONArray("tracks")).map { it.track },
-        )
+    private fun encodeCollection(c: CollectionPage): JSONObject = JSONObject().apply {
+        put("ref", c.ref)
+        put("title", c.title)
+        put("subtitle", c.subtitle.orEmpty())
+        put("subtitleRef", c.subtitleRef.orEmpty())
+        put("image", c.image.orEmpty())
+        put("description", c.description.orEmpty())
+        put("date", c.date.orEmpty())
+        put("label", c.label.orEmpty())
+        put("copyright", c.copyright.orEmpty())
+        put("plays", c.plays)
+        put("followers", c.followers)
+        put("totalTracks", c.totalTracks)
+        put("tracks", encodeTracks(c.tracks.map { ApiTrack(it) }))
     }
 
-    /** Référence d'un album connu seulement par son nom (menu ⋮ d'un titre) : premier album du même artiste. */
-    suspend fun findAlbumRef(album: String, artist: String): String? {
-        val albums = cards(getOrCached("search", "q" to "$album $artist".trim()).optJSONArray("albums"))
-        val main = artist.substringBefore(",").trim()
-        return (albums.firstOrNull { it.title.equals(album, true) && it.subtitle.orEmpty().contains(main, true) }
-            ?: albums.firstOrNull { it.title.equals(album, true) }
-            ?: albums.firstOrNull { it.subtitle.orEmpty().contains(main, true) })?.ref
-    }
+    private fun decodeCollection(kind: String, ref: String, o: JSONObject): CollectionPage = CollectionPage(
+        kind = kind,
+        ref = o.optString("ref").ifBlank { ref },
+        title = o.optString("title"),
+        subtitle = o.optString("subtitle").ifBlank { null },
+        subtitleRef = o.optString("subtitleRef").ifBlank { null },
+        image = o.optString("image").ifBlank { null },
+        description = o.optString("description").ifBlank { null },
+        date = o.optString("date").ifBlank { null },
+        label = o.optString("label").ifBlank { null },
+        copyright = o.optString("copyright").ifBlank { null },
+        plays = o.optLong("plays"),
+        followers = o.optLong("followers"),
+        totalTracks = o.optInt("totalTracks"),
+        tracks = decodeTracks(o.optJSONArray("tracks")).map { it.track },
+    )
 
-    /** Radio Spotify d'un artiste (bouton « Radio de l'artiste »). */
-    suspend fun artistRadio(name: String): List<TrackResult> =
-        tracks(get("radio", "seed" to "artist", "name" to name).optJSONArray("tracks")).map { it.track }
-
-    /** Titres liés d'Audiomack (compte partagé), dernier recours des suggestions. Vide si l'API n'a rien. */
-    suspend fun radio(seedId: String, artists: String, title: String, durationMs: Long): List<TrackResult> {
-        val o = try {
-            get(
-                "radio",
-                "seed" to "track",
-                "am" to if (seedId.startsWith("am:")) seedId.removePrefix("am:") else "",
-                "q" to "$artists $title".trim(),
-                "duration" to if (durationMs > 0) "${(durationMs + 500) / 1000}" else "",
-                "artist" to artists,
-                // YouTube et la radio Spotify sont déjà demandés par l'appli avant : seulement Audiomack ici.
-                "sources" to "audiomack",
-            )
-        } catch (e: NotFound) {
-            return emptyList()
-        }
-        return tracks(o.optJSONArray("tracks")).map { it.track }
-    }
-
-    /**
-     * Paroles via l'API (même recherche LRCLIB que le site, avec contrôle de durée, en cache 24 h pour
-     * tout le monde). Rend null si l'API répond qu'il n'y en a pas ; lève une exception si elle ne
-     * répond pas, pour que l'appelant essaie LRCLIB en direct.
-     */
-    suspend fun lyrics(artist: String, title: String, album: String?, durationSec: Long): LyricsResult? {
-        val o = try {
-            get("lyrics", "artist" to artist, "title" to title, "album" to album.orEmpty(), "duration" to if (durationSec > 0) "$durationSec" else "")
-        } catch (e: NotFound) {
-            return null
-        }
-        val a = o.optJSONArray("lines") ?: return null
-        val lines = (0 until a.length()).map { a.getJSONObject(it).let { l -> LyricLine(l.optLong("t"), l.optString("text")) } }
-        return if (lines.isEmpty()) null else LyricsResult(lines, isSynced = o.optBoolean("synced"))
-    }
-
-    private class NotFound : IOException("introuvable")
-
-    /** Réseau d'abord ; sans réseau, dernière réponse enregistrée sur le téléphone. */
-    private suspend fun getOrCached(route: String, vararg params: Pair<String, String>): JSONObject = withContext(Dispatchers.IO) {
-        val key = "$route?" + params.joinToString("&") { "${it.first}=${it.second}" }
-        try {
-            get(route, *params).also { OfflineCache.write(key, it.toString()) }
-        } catch (e: NotFound) {
-            throw e
-        } catch (e: IOException) {
-            OfflineCache.read(key)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: throw e
+    private fun encodeTracks(list: List<ApiTrack>): JSONArray = JSONArray().apply {
+        list.forEach { it ->
+            put(JSONObject().apply {
+                put("id", it.track.id)
+                put("title", it.track.name)
+                put("artist", it.track.artists)
+                put("album", it.track.album)
+                put("duration", (it.track.durationMs + 500) / 1000)
+                put("image", it.track.cover.orEmpty())
+                put("explicit", it.track.isExplicit)
+                put("rank", it.rank)
+                put("change", it.change)
+                put("plays", it.plays)
+            })
         }
     }
 
-    private suspend fun get(route: String, vararg params: Pair<String, String>): JSONObject = withContext(Dispatchers.IO) {
-        val url = "$base/$route".toHttpUrl().newBuilder()
-            .apply { params.filter { it.second.isNotBlank() }.forEach { addQueryParameter(it.first, it.second) } }
-            .build()
-        val request = Request.Builder().url(url).header("X-Api-Key", BuildConfig.ONLINE_RESOLVE_API_KEY).build()
-        http.newCall(request).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (resp.code == 404) throw NotFound()
-            if (!resp.isSuccessful) {
-                val message = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
-                throw IOException(message.ifBlank { "Erreur ${resp.code}" })
-            }
-            JSONObject(body)
-        }
-    }
-
-    private fun tracks(a: JSONArray?): List<ApiTrack> = (0 until (a?.length() ?: 0)).map { i ->
+    private fun decodeTracks(a: JSONArray?): List<ApiTrack> = (0 until (a?.length() ?: 0)).map { i ->
         val t = a!!.getJSONObject(i)
         ApiTrack(
             track = TrackResult(
@@ -244,7 +507,21 @@ object SpotiwoopApi {
         )
     }
 
-    private fun cards(a: JSONArray?): List<ApiCard> = (0 until (a?.length() ?: 0)).map { i ->
+    private fun encodeCards(list: List<ApiCard>): JSONArray = JSONArray().apply {
+        list.forEach { c ->
+            put(JSONObject().apply {
+                put("kind", c.kind)
+                put("ref", c.ref)
+                put("title", c.title)
+                put("subtitle", c.subtitle.orEmpty())
+                put("image", c.image.orEmpty())
+                put("explicit", c.explicit)
+                put("plays", c.plays)
+            })
+        }
+    }
+
+    private fun decodeCards(a: JSONArray?): List<ApiCard> = (0 until (a?.length() ?: 0)).map { i ->
         val c = a!!.getJSONObject(i)
         ApiCard(
             kind = c.optString("kind"),

@@ -93,6 +93,8 @@ object DownloadManager {
         return _downloadingIds.value.contains(trackId)
     }
 
+    private fun safeFileName(id: String): String = id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+
     fun downloadTrack(track: TrackResult) {
         if (isDownloaded(track.id) || isDownloading(track.id)) return
         val dir = musicDir ?: return
@@ -102,13 +104,14 @@ object DownloadManager {
         _failedIds.update { it - track.id }
 
         scope.launch {
+            val safeId = safeFileName(track.id)
             try {
                 slots.withPermit {
                 // 1. Résolution de l'URL audio
                 val resolved = StreamResolver.resolve(track.id, track.artists, track.name, track.durationMs)
 
                 // 2. Téléchargement du fichier audio avec suivi de progression
-                val audioFile = File(dir, "${track.id}.${audioExtension(resolved)}")
+                val audioFile = File(dir, "$safeId.${audioExtension(resolved)}")
 
                 val reqBuilder = Request.Builder().url(resolved.url)
                 resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
@@ -141,7 +144,7 @@ object DownloadManager {
                 // 3. Téléchargement de la pochette si disponible
                 var localCoverPath: String? = null
                 if (!track.cover.isNullOrBlank()) {
-                    val coverFile = File(dir, "${track.id}_cover.jpg")
+                    val coverFile = File(dir, "${safeId}_cover.jpg")
                     try {
                         val cReq = Request.Builder().url(track.cover).build()
                         http.newCall(cReq).execute().use { cResp ->
@@ -171,7 +174,7 @@ object DownloadManager {
                 android.util.Log.e("DownloadManager", "Erreur téléchargement ${track.name}: ${e.message}")
                 _failedIds.update { it + track.id }
                 if (!_downloads.value.any { it.track.id == track.id }) {
-                    AUDIO_EXTENSIONS.map { File(dir, "${track.id}.$it") }.filter { it.exists() }.forEach { it.delete() }
+                    AUDIO_EXTENSIONS.map { File(dir, "$safeId.$it") }.filter { it.exists() }.forEach { it.delete() }
                 }
             } finally {
                 _downloadingIds.update { it - track.id }
